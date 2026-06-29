@@ -1,5 +1,11 @@
+import os
+import sys
 import tkinter as tk
+import zipfile
+from datetime import datetime
 from tkinter import messagebox, ttk
+from xml.etree import ElementTree
+from xml.sax.saxutils import escape
 
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
@@ -15,14 +21,46 @@ from sklearn.model_selection import train_test_split
 from sklearn.tree import DecisionTreeClassifier
 
 
-DATASET_PATH = "dataset_kelulusan_final.csv"
+def get_resource_path(filename):
+    if getattr(sys, "frozen", False):
+        base_path = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+    else:
+        base_path = os.path.dirname(os.path.abspath(__file__))
+
+    return os.path.join(base_path, filename)
+
+
+def get_output_path(filename):
+    if getattr(sys, "frozen", False):
+        base_path = os.path.dirname(sys.executable)
+    else:
+        base_path = os.path.dirname(os.path.abspath(__file__))
+
+    return os.path.join(base_path, filename)
+
+
+DATASET_PATH = get_resource_path("dataset_kelulusan_final.csv")
+RESULT_PATH = get_output_path("hasil_prediksi.xlsx")
 FEATURE_COLUMNS = ["UTS", "UAS", "Tugas", "Kehadiran"]
 TARGET_COLUMN = "Kelulusan"
+RESULT_COLUMNS = [
+    "Tanggal",
+    "Nama Siswa",
+    "UTS",
+    "UAS",
+    "Tugas",
+    "Kehadiran",
+    "Algoritma",
+    "Hasil Prediksi",
+]
 
 decision_tree_model = None
 random_forest_model = None
 accuracy_results = {}
 evaluation_results = {}
+algoritma_terakhir = None
+hasil_prediksi_terakhir = None
+data_prediksi_terakhir = None
 
 entry_nama = None
 entry_uts = None
@@ -36,6 +74,7 @@ button_dt = None
 button_rf = None
 button_accuracy = None
 button_evaluation = None
+button_save = None
 status_var = None
 
 
@@ -167,9 +206,22 @@ def format_status(status):
 
 
 def show_prediction(nama, algoritma, status):
+    global algoritma_terakhir, hasil_prediksi_terakhir, data_prediksi_terakhir
+
+    hasil_prediksi = format_status(status)
+    algoritma_terakhir = algoritma
+    hasil_prediksi_terakhir = hasil_prediksi
+    data_prediksi_terakhir = {
+        "Nama Siswa": nama,
+        "UTS": float(entry_uts.get().strip()),
+        "UAS": float(entry_uas.get().strip()),
+        "Tugas": float(entry_tugas.get().strip()),
+        "Kehadiran": float(entry_kehadiran.get().strip()),
+    }
+
     label_hasil_nama.config(text=nama)
     label_hasil_algoritma.config(text=algoritma)
-    label_hasil_status.config(text=format_status(status))
+    label_hasil_status.config(text=hasil_prediksi)
     status_var.set(f"Prediksi berhasil menggunakan {algoritma}.")
 
 
@@ -262,7 +314,233 @@ def show_evaluation():
     status_var.set("Evaluasi model ditampilkan.")
 
 
+def get_excel_column_name(column_number):
+    column_name = ""
+    while column_number:
+        column_number, remainder = divmod(column_number - 1, 26)
+        column_name = chr(65 + remainder) + column_name
+
+    return column_name
+
+
+def get_excel_column_number(cell_reference):
+    column_letters = "".join(character for character in cell_reference if character.isalpha())
+    column_number = 0
+    for character in column_letters:
+        column_number = column_number * 26 + ord(character.upper()) - 64
+
+    return column_number
+
+
+def format_excel_cell_value(value):
+    if pd.isna(value):
+        return ""
+
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+
+    return str(value)
+
+
+def read_inline_text(cell, namespace):
+    text_values = []
+    inline_string = cell.find(f"{{{namespace}}}is")
+    if inline_string is not None:
+        for text_node in inline_string.iter(f"{{{namespace}}}t"):
+            text_values.append(text_node.text or "")
+
+    return "".join(text_values)
+
+
+def read_shared_strings(xlsx_file, namespace):
+    if "xl/sharedStrings.xml" not in xlsx_file.namelist():
+        return []
+
+    shared_strings_root = ElementTree.fromstring(xlsx_file.read("xl/sharedStrings.xml"))
+    shared_strings = []
+    for string_item in shared_strings_root.findall(f"{{{namespace}}}si"):
+        text_values = [
+            text_node.text or ""
+            for text_node in string_item.iter(f"{{{namespace}}}t")
+        ]
+        shared_strings.append("".join(text_values))
+
+    return shared_strings
+
+
+def read_existing_excel():
+    if not os.path.exists(RESULT_PATH):
+        return pd.DataFrame(columns=RESULT_COLUMNS)
+
+    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+    try:
+        with zipfile.ZipFile(RESULT_PATH, "r") as xlsx_file:
+            shared_strings = read_shared_strings(xlsx_file, namespace)
+            worksheet_root = ElementTree.fromstring(xlsx_file.read("xl/worksheets/sheet1.xml"))
+            rows = []
+
+            for row in worksheet_root.findall(f".//{{{namespace}}}row"):
+                row_values = {}
+                for cell in row.findall(f"{{{namespace}}}c"):
+                    cell_reference = cell.attrib.get("r", "")
+                    column_index = get_excel_column_number(cell_reference)
+                    cell_type = cell.attrib.get("t")
+                    value_node = cell.find(f"{{{namespace}}}v")
+                    value = ""
+
+                    if cell_type == "inlineStr":
+                        value = read_inline_text(cell, namespace)
+                    elif cell_type == "s" and value_node is not None:
+                        shared_index = int(value_node.text)
+                        value = shared_strings[shared_index]
+                    elif value_node is not None:
+                        value = value_node.text or ""
+
+                    row_values[column_index] = value
+
+                if row_values:
+                    maximum_column = max(row_values)
+                    rows.append([
+                        row_values.get(column_index, "")
+                        for column_index in range(1, maximum_column + 1)
+                    ])
+
+            if not rows:
+                return pd.DataFrame(columns=RESULT_COLUMNS)
+
+            headers = rows[0]
+            data_rows = rows[1:]
+            existing_data = pd.DataFrame(data_rows, columns=headers)
+            return existing_data.reindex(columns=RESULT_COLUMNS)
+    except Exception:
+        return pd.read_excel(RESULT_PATH).reindex(columns=RESULT_COLUMNS)
+
+
+def build_worksheet_xml(result_data):
+    rows = [RESULT_COLUMNS] + result_data[RESULT_COLUMNS].fillna("").values.tolist()
+    maximum_row = len(rows)
+    maximum_column = len(RESULT_COLUMNS)
+    dimension = f"A1:{get_excel_column_name(maximum_column)}{maximum_row}"
+    sheet_xml = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
+        f'<dimension ref="{dimension}"/>',
+        "<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>",
+        "<sheetFormatPr defaultRowHeight=\"15\"/>",
+        "<sheetData>",
+    ]
+
+    for row_index, row_values in enumerate(rows, start=1):
+        sheet_xml.append(f'<row r="{row_index}">')
+        for column_index, value in enumerate(row_values, start=1):
+            cell_reference = f"{get_excel_column_name(column_index)}{row_index}"
+            value_text = format_excel_cell_value(value)
+            if column_index in [3, 4, 5, 6] and row_index > 1 and value_text != "":
+                sheet_xml.append(f'<c r="{cell_reference}"><v>{escape(value_text)}</v></c>')
+            else:
+                sheet_xml.append(
+                    f'<c r="{cell_reference}" t="inlineStr"><is><t>'
+                    f'{escape(value_text)}</t></is></c>'
+                )
+        sheet_xml.append("</row>")
+
+    sheet_xml.extend([
+        "</sheetData>",
+        "</worksheet>",
+    ])
+
+    return "".join(sheet_xml)
+
+
+def write_excel_file(result_data):
+    result_data = result_data.reindex(columns=RESULT_COLUMNS)
+    content_types_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
+</Types>"""
+    root_rels_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
+</Relationships>"""
+    workbook_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Hasil Prediksi" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"""
+    workbook_rels_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"""
+    app_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+<Application>Python Tkinter</Application>
+</Properties>"""
+    created_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    core_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<dc:creator>Aplikasi Prediksi Kelulusan Siswa SD</dc:creator>
+<cp:lastModifiedBy>Aplikasi Prediksi Kelulusan Siswa SD</cp:lastModifiedBy>
+<dcterms:created xsi:type="dcterms:W3CDTF">{created_at}</dcterms:created>
+<dcterms:modified xsi:type="dcterms:W3CDTF">{created_at}</dcterms:modified>
+</cp:coreProperties>"""
+
+    with zipfile.ZipFile(RESULT_PATH, "w", zipfile.ZIP_DEFLATED) as xlsx_file:
+        xlsx_file.writestr("[Content_Types].xml", content_types_xml)
+        xlsx_file.writestr("_rels/.rels", root_rels_xml)
+        xlsx_file.writestr("xl/workbook.xml", workbook_xml)
+        xlsx_file.writestr("xl/_rels/workbook.xml.rels", workbook_rels_xml)
+        xlsx_file.writestr("xl/worksheets/sheet1.xml", build_worksheet_xml(result_data))
+        xlsx_file.writestr("docProps/app.xml", app_xml)
+        xlsx_file.writestr("docProps/core.xml", core_xml)
+
+
+def simpan_hasil():
+    if not algoritma_terakhir or not hasil_prediksi_terakhir or not data_prediksi_terakhir:
+        messagebox.showwarning(
+            "Simpan Hasil",
+            "Silakan lakukan prediksi terlebih dahulu.",
+        )
+        return
+
+    new_data = pd.DataFrame(
+        [
+            {
+                "Tanggal": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "Nama Siswa": data_prediksi_terakhir["Nama Siswa"],
+                "UTS": data_prediksi_terakhir["UTS"],
+                "UAS": data_prediksi_terakhir["UAS"],
+                "Tugas": data_prediksi_terakhir["Tugas"],
+                "Kehadiran": data_prediksi_terakhir["Kehadiran"],
+                "Algoritma": algoritma_terakhir,
+                "Hasil Prediksi": hasil_prediksi_terakhir,
+            }
+        ]
+    )
+
+    try:
+        existing_data = read_existing_excel()
+        result_data = pd.concat([existing_data, new_data], ignore_index=True)
+        write_excel_file(result_data)
+        messagebox.showinfo("Simpan Hasil", "Hasil prediksi berhasil disimpan.")
+        status_var.set(f"Hasil prediksi disimpan ke {RESULT_PATH}.")
+    except Exception as error:
+        messagebox.showerror(
+            "Simpan Hasil",
+            f"Gagal menyimpan hasil prediksi.\n\nDetail: {error}",
+        )
+
+
 def reset_form():
+    global algoritma_terakhir, hasil_prediksi_terakhir, data_prediksi_terakhir
+
     entry_nama.delete(0, tk.END)
     entry_uts.delete(0, tk.END)
     entry_uas.delete(0, tk.END)
@@ -271,6 +549,9 @@ def reset_form():
     label_hasil_nama.config(text="-")
     label_hasil_algoritma.config(text="-")
     label_hasil_status.config(text="-")
+    algoritma_terakhir = None
+    hasil_prediksi_terakhir = None
+    data_prediksi_terakhir = None
     status_var.set("Form telah direset.")
     entry_nama.focus()
 
@@ -298,16 +579,17 @@ def set_buttons_state(state):
     button_rf.config(state=state)
     button_accuracy.config(state=state)
     button_evaluation.config(state=state)
+    button_save.config(state=state)
 
 
 def build_gui():
     global entry_nama, entry_uts, entry_uas, entry_tugas, entry_kehadiran
     global label_hasil_nama, label_hasil_algoritma, label_hasil_status
-    global button_dt, button_rf, button_accuracy, button_evaluation, status_var
+    global button_dt, button_rf, button_accuracy, button_evaluation, button_save, status_var
 
     root = tk.Tk()
     root.title("Aplikasi Prediksi Kelulusan Siswa SD")
-    root.geometry("750x580")
+    root.geometry("750x620")
     root.resizable(False, False)
     root.configure(bg="#eef4fb")
 
@@ -377,31 +659,38 @@ def build_gui():
     )
     button_rf.grid(row=0, column=1, padx=5, pady=5, sticky="ew")
 
+    button_save = ttk.Button(
+        button_frame,
+        text="Simpan Hasil",
+        command=simpan_hasil,
+    )
+    button_save.grid(row=1, column=0, columnspan=2, padx=5, pady=5, sticky="ew")
+
     button_accuracy = ttk.Button(
         button_frame,
         text="Akurasi Model",
         command=show_accuracy,
     )
-    button_accuracy.grid(row=1, column=0, padx=5, pady=5, sticky="ew")
+    button_accuracy.grid(row=2, column=0, padx=5, pady=5, sticky="ew")
 
     button_evaluation = ttk.Button(
         button_frame,
         text="Tampilkan Evaluasi",
         command=show_evaluation,
     )
-    button_evaluation.grid(row=1, column=1, padx=5, pady=5, sticky="ew")
+    button_evaluation.grid(row=2, column=1, padx=5, pady=5, sticky="ew")
 
     ttk.Button(
         button_frame,
         text="Reset",
         command=reset_form,
-    ).grid(row=2, column=0, padx=5, pady=5, sticky="ew")
+    ).grid(row=3, column=0, padx=5, pady=5, sticky="ew")
 
     ttk.Button(
         button_frame,
         text="Keluar",
         command=root.destroy,
-    ).grid(row=2, column=1, padx=5, pady=5, sticky="ew")
+    ).grid(row=3, column=1, padx=5, pady=5, sticky="ew")
 
     button_frame.columnconfigure(0, weight=1)
     button_frame.columnconfigure(1, weight=1)
