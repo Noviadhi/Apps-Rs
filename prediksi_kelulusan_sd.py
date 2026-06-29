@@ -95,16 +95,26 @@ def load_dataset():
 def train_models():
     global decision_tree_model, random_forest_model, accuracy_results, evaluation_results
 
-    dataset = load_dataset()
-    X = dataset[FEATURE_COLUMNS]
-    y = dataset[TARGET_COLUMN]
+    data = load_dataset()
+    X = data[FEATURE_COLUMNS]
+    y = data[TARGET_COLUMN]
+
+    print("Distribusi Dataset:")
+    print(data["Kelulusan"].value_counts())
 
     X_train, X_test, y_train, y_test = train_test_split(
         X,
         y,
         test_size=0.2,
         random_state=42,
+        stratify=y,
     )
+
+    print("\nDistribusi Data Training:")
+    print(y_train.value_counts())
+
+    print("\nDistribusi Data Testing:")
+    print(y_test.value_counts())
 
     decision_tree_model = DecisionTreeClassifier(random_state=42)
     random_forest_model = RandomForestClassifier(n_estimators=100, random_state=42)
